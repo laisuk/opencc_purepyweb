@@ -17,7 +17,6 @@ let dictionaryCardId = 0;
 let availableDictionarySlots = [];
 let fileName = "";
 let fileBytes = null;
-let preservingFile = false;
 let officeDownloadUrl = null;
 let officeDownloadName = "";
 let editorLeft;
@@ -50,7 +49,6 @@ const configDescriptions = {
     seal2t: "Small Seal Script → Traditional Chinese"
 };
 
-const fmtCount = text => Array.from(text).length.toLocaleString();
 const errorText = error => error instanceof Error ? error.message : String(error);
 
 function log(message) {
@@ -80,8 +78,6 @@ function refresh() {
         $(id).disabled = busy || !ready;
     $("officeDrop").classList.toggle("disabled", busy || !ready);
     $("officeDrop").setAttribute("aria-disabled", String(busy || !ready));
-    $("inputCount").textContent = fmtCount(editorLeft.get());
-    $("outputCount").textContent = fmtCount(editorRight.get());
 }
 
 async function runBusy(action) {
@@ -151,60 +147,161 @@ function initializeTheme() {
     apply();
 }
 
+function countStringCodePoints(value) {
+    let count = value.length;
+    for (let i = 0; i < value.length - 1; i++) {
+        if (value.codePointAt(i) > 0xffff) {
+            count--;
+            i++;
+        }
+    }
+    return count;
+}
+
+function countDocCodePoints(doc, from = 0, to = doc.length) {
+    if (from === to) return 0;
+    let count = 0;
+    const cursor = doc.iterRange(from, to);
+    while (!cursor.next().done) {
+        count += cursor.lineBreak ? 1 : countStringCodePoints(cursor.value);
+    }
+    return count;
+}
+
+function pairCrosses(doc, pos) {
+    return pos > 0 && pos < doc.length && doc.sliceString(pos - 1, pos + 1).codePointAt(0) > 0xffff ? 1 : 0;
+}
+
+function countChangedRange(doc, from, to) {
+    // Include pairs crossing an edge, even for an empty insertion/deletion range.
+    return countDocCodePoints(doc, from, to) - pairCrosses(doc, from) -
+        (from === to ? 0 : pairCrosses(doc, to));
+}
+
+
 // The reference demo uses CodeMirror with line numbers. Keep an editable
 // textarea fallback if the external editor CDN is unavailable/offline.
 async function makeEditors() {
     const initialText = "汉字转换测试：计算机软件和网络。";
 
-    function makeFallback(id, value, readOnly, onChange) {
-        const field = document.createElement("textarea");
-        field.className = "editor-textarea-fallback";
-        field.value = value;
-        field.readOnly = readOnly;
-        field.spellcheck = false;
-        $(id).appendChild(field);
-        field.addEventListener("input", onChange);
-        return {
-            get: () => field.value, set: text => {
-                field.value = text;
+    function makeFallback(id, counter, value, readOnly, onChange) {
+        let field;
+        let count;
+        const render = () => { counter.textContent = count.toLocaleString(); };
+        const prepare = text => {
+            const doc = text.replace(/\r\n?/g, "\n");
+            return {doc, count: countStringCodePoints(doc), rawExtra: text.length - doc.length};
+        };
+        const setPrepared = prepared => {
+            field.value = prepared.doc;
+            count = prepared.count;
+            render();
+        };
+        const start = text => {
+            const next = document.createElement("textarea");
+            next.className = "editor-textarea-fallback";
+            next.readOnly = readOnly;
+            next.spellcheck = false;
+            if (field) field.replaceWith(next);
+            else $(id).appendChild(next);
+            field = next;
+            const prepared = prepare(text);
+            setPrepared(prepared);
+            next.addEventListener("input", () => {
+                count = countStringCodePoints(next.value);
+                render();
                 onChange?.();
-            }, focus: () => field.focus()
+            });
+            return count + prepared.rawExtra;
+        };
+        start(value);
+        return {
+            get: () => field.value, count: () => count, prepare, setPrepared, start,
+            set(text) {
+                setPrepared(prepare(text));
+                onChange?.();
+            },
+            focus: () => field.focus()
         };
     }
 
     // Render native editors immediately; CodeMirror progressively enhances them.
-    editorLeft = makeFallback("editor-left", initialText, false, onInputChanged);
-    editorRight = makeFallback("editor-right", "", true, onOutputChanged);
+    const inputCount = $("inputCount");
+    const outputCount = $("outputCount");
+    editorLeft = makeFallback("editor-left", inputCount, initialText, false, clearOpenedTextFile);
+    editorRight = makeFallback("editor-right", outputCount, "", true);
     refresh();
     try {
-        const [{EditorState}, {EditorView, keymap, lineNumbers}, {
+        const [{Annotation, EditorState, StateField}, {EditorView, keymap, lineNumbers}, {
             defaultKeymap,
             history,
-            historyKeymap
+            historyKeymap,
+            isolateHistory
         }] = await Promise.all([
             import("https://esm.sh/@codemirror/state"),
             import("https://esm.sh/@codemirror/view"),
             import("https://esm.sh/@codemirror/commands")
         ]);
 
-        function create(id, value, readOnly, onChange) {
-            const view = new EditorView({
-                parent: $(id),
-                state: EditorState.create({
-                    doc: value,
-                    extensions: [
-                        lineNumbers(), history(), keymap.of([...defaultKeymap, ...historyKeymap]),
-                        EditorView.lineWrapping, EditorView.editable.of(!readOnly),
-                        EditorState.readOnly.of(readOnly),
-                        EditorView.updateListener.of(update => {
-                            if (update.docChanged) onChange?.();
-                        })
-                    ]
+        const replacementCount = Annotation.define();
+        const codePointCount = StateField.define({
+            create: state => countDocCodePoints(state.doc),
+            update(count, transaction) {
+                if (!transaction.docChanged) return count;
+                const preparedCount = transaction.annotation(replacementCount);
+                if (preparedCount !== undefined) return preparedCount;
+
+                const previous = transaction.startState.doc;
+                const current = transaction.newDoc;
+                let updated = count;
+                transaction.changes.iterChangedRanges((fromA, toA, fromB, toB) => {
+                    const removed = fromA === 0 && toA === previous.length
+                        ? count : countChangedRange(previous, fromA, toA);
+                    updated += countChangedRange(current, fromB, toB) - removed;
+                });
+                return updated;
+            }
+        });
+
+        function create(id, counter, value, readOnly, onChange) {
+            const render = state => { counter.textContent = state.field(codePointCount).toLocaleString(); };
+            const extensions = [
+                codePointCount, lineNumbers(),
+                keymap.of(readOnly ? defaultKeymap : [...defaultKeymap, ...historyKeymap]),
+                EditorView.lineWrapping, EditorView.editable.of(!readOnly),
+                EditorState.readOnly.of(readOnly),
+                EditorView.updateListener.of(update => {
+                    if (update.docChanged) {
+                        render(update.state);
+                        onChange?.();
+                    }
                 })
+            ];
+            if (!readOnly) extensions.push(history());
+
+            const state = EditorState.create({doc: value, extensions});
+            const view = new EditorView({parent: $(id), state});
+            render(state);
+            const replace = (insert, annotations) => view.dispatch({
+                changes: {from: 0, to: view.state.doc.length, insert},
+                annotations
             });
             return {
                 get: () => view.state.doc.toString(),
-                set: text => view.dispatch({changes: {from: 0, to: view.state.doc.length, insert: text}}),
+                count: () => view.state.field(codePointCount),
+                set: text => replace(text, readOnly ? undefined : isolateHistory.of("full")),
+                prepare(text) {
+                    const doc = view.state.toText(text);
+                    return {doc, count: countDocCodePoints(doc), rawExtra: text.length - doc.length};
+                },
+                setPrepared: prepared => replace(prepared.doc, replacementCount.of(prepared.count)),
+                start(text) {
+                    const state = EditorState.create({doc: text, extensions});
+                    view.setState(state);
+                    render(state);
+                    // Default CodeMirror line splitting collapses CRLF to one LF.
+                    return state.field(codePointCount) + text.length - state.doc.length;
+                },
                 focus: () => view.focus()
             };
         }
@@ -213,41 +310,18 @@ async function makeEditors() {
         const currentOutput = editorRight.get();
         $("editor-left").replaceChildren();
         $("editor-right").replaceChildren();
-        editorLeft = create("editor-left", currentInput, false, onInputChanged);
-        editorRight = create("editor-right", currentOutput, true, onOutputChanged);
+        editorLeft = create("editor-left", inputCount, currentInput, false, clearOpenedTextFile);
+        editorRight = create("editor-right", outputCount, currentOutput, true);
     } catch (error) {
         console.warn("CodeMirror unavailable; keeping native textareas", error);
         info("CodeMirror CDN unavailable; using native textareas.");
     }
-    refresh();
 }
 
 function clearOpenedTextFile() {
     fileName = "";
     fileBytes = null;
     $("openedFileName").textContent = "";
-}
-
-function onInputChanged() {
-    if (!preservingFile) clearOpenedTextFile();
-    if (editorLeft) $("inputCount").textContent = fmtCount(editorLeft.get());
-}
-
-function onOutputChanged() {
-    if (editorRight) $("outputCount").textContent = fmtCount(editorRight.get());
-}
-
-function setInput(text, preserveFile = false) {
-    preservingFile = preserveFile;
-    try {
-        editorLeft.set(text);
-    } finally {
-        preservingFile = false;
-    }
-}
-
-function setOutput(text) {
-    editorRight.set(text);
 }
 
 function loadPyodideScript() {
@@ -356,6 +430,7 @@ async function doConvert() {
     await runBusy(async () => {
         const input = editorLeft.get();
         if (!input) return info("Convert: input is empty.");
+        const inputCount = editorLeft.count();
         const config = $("config").value;
         const punctuation = $("punctuation").checked;
         info(`Converting (${config})...`);
@@ -367,10 +442,12 @@ async function doConvert() {
         await pyRun("_web_check = _web_cc.zho_check(_web_result)");
         const kind = pyResult("_web_check");
         const language = kind === 1 ? "Traditional Chinese" : kind === 2 ? "Simplified Chinese" : "Other";
-        const charsPerSecond = elapsed > 0 ? Array.from(input).length / (elapsed / 1000) : 0;
-        info(`Config: ${config}\nPunctuation: ${punctuation ? "enabled" : "disabled"}\nCharacters processed: ${fmtCount(input)}\nOutput characters: ${fmtCount(converted)}\nConversion time: ${elapsed.toFixed(2)} ms\nThroughput: ${(charsPerSecond / 1e6).toFixed(2)}M chars/sec\nOutput language detected: ${language}`);
+        const output = editorRight.prepare(converted);
+        const outputCount = output.count + output.rawExtra;
+        const charsPerSecond = elapsed > 0 ? inputCount / (elapsed / 1000) : 0;
+        info(`Config: ${config}\nPunctuation: ${punctuation ? "enabled" : "disabled"}\nCharacters processed: ${inputCount.toLocaleString()}\nOutput characters: ${outputCount.toLocaleString()}\nConversion time: ${elapsed.toFixed(2)} ms\nThroughput: ${(charsPerSecond / 1e6).toFixed(2)}M chars/sec\nOutput language detected: ${language}`);
         await nextPaint();
-        setOutput(converted);
+        editorRight.setPrepared(output);
     });
 }
 
@@ -512,16 +589,34 @@ async function replaceDictionaries(reset = false) {
 }
 
 function decodeTextBytes(bytes, encoding) {
-    return new TextDecoder(encoding, {fatal: false}).decode(bytes);
+    if (encoding !== "utf-32le" && encoding !== "utf-32be") {
+        return new TextDecoder(encoding).decode(bytes);
+    }
+
+    const littleEndian = encoding === "utf-32le";
+    const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let offset = data.byteLength >= 4 && data.getUint32(0, littleEndian) === 0xfeff ? 4 : 0;
+    let text = "";
+    for (; offset + 4 <= data.byteLength; offset += 4) {
+        const codePoint = data.getUint32(offset, littleEndian);
+        if (codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)) {
+            text += "\ufffd";
+        } else {
+            text += String.fromCodePoint(codePoint);
+        }
+    }
+    if (offset !== data.byteLength) {
+        text += "\ufffd";
+    }
+    return text;
 }
 
 function refreshOpenedTextFile() {
     if (!fileBytes) return;
     try {
         const text = decodeTextBytes(fileBytes, $("textEncoding").value);
-        setInput(text, true);
-        editorLeft.focus();
-        info(`Opened ${fileName} as ${$("textEncoding").selectedOptions[0].text} (${fmtCount(text)} characters).`);
+        const rawCount = editorLeft.start(text);
+        info(`Opened ${fileName} as ${$("textEncoding").selectedOptions[0].text} (${rawCount.toLocaleString()} characters).`);
     } catch (error) {
         info(`Failed to decode file: ${errorText(error)}`);
     }
@@ -530,10 +625,10 @@ function refreshOpenedTextFile() {
 async function openTextFile(file) {
     try {
         const bytes = new Uint8Array(await file.arrayBuffer());
-        const detected = detectCjkEncoding(bytes);
         fileBytes = bytes;
         fileName = file.name;
         $("openedFileName").textContent = fileName;
+        const detected = detectCjkEncoding(bytes);
         if (detected.detected) $("textEncoding").value = detected.encoding;
         refreshOpenedTextFile();
     } catch (error) {
@@ -704,7 +799,7 @@ function wireUI() {
     $("resetDictionariesBtn").addEventListener("click", () => replaceDictionaries(true));
     $("pasteBtn").addEventListener("click", async () => {
         try {
-            setInput(await navigator.clipboard.readText());
+            editorLeft.set(await navigator.clipboard.readText());
             $("textEncoding").value = "utf-8";
             info("Pasted clipboard text.");
         } catch (error) {
@@ -720,12 +815,13 @@ function wireUI() {
         }
     });
     $("clearInputBtn").addEventListener("click", () => {
-        setInput("");
+        editorLeft.start("");
+        clearOpenedTextFile();
         $("textEncoding").value = "utf-8";
         info("Input cleared.");
     });
     $("clearOutputBtn").addEventListener("click", () => {
-        setOutput("");
+        editorRight.set("");
         info("Output cleared.");
     });
     $("downloadOutputBtn").addEventListener("click", () => {
@@ -739,7 +835,7 @@ function wireUI() {
         if (!input) return info("Normalize: input is empty.");
         setPy("_web_input", input);
         await pyRun("_web_normalized = OpenCC.normalize_compat_extended(_web_input)");
-        setInput(pyResult("_web_normalized"));
+        editorLeft.set(pyResult("_web_normalized"));
         editorLeft.focus();
         info("Input normalized with extended Unicode compatibility normalization.");
     }));
@@ -748,7 +844,7 @@ function wireUI() {
             const input = editorLeft.get();
             const fixed = repairGbMojibake(input);
             if (fixed === input) return info("GB Mojibake: nothing to repair.");
-            setInput(fixed);
+            editorLeft.set(fixed);
             editorLeft.focus();
             info("Input repaired from GB Mojibake.");
         } catch (_) {
@@ -760,7 +856,7 @@ function wireUI() {
         if (!text) return info("DeTofu: output is empty.");
         setPy("_web_output", text);
         await pyRun("_web_detofued = OpenCC.detofu(_web_output, 'ext-b')");
-        setOutput(pyResult("_web_detofued"));
+        editorRight.set(pyResult("_web_detofued"));
         editorRight.focus();
         info("Output processed with DeTofu (ExtB).");
     }));
