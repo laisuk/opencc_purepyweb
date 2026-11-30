@@ -234,7 +234,7 @@ function probeBig5(data, count) {
     const distribution = new DistributionAnalysis(
         BIG5_FREQUENT_BITS, 5376, 0.75, getBig5Order);
 
-    return feedProber(data, count, stateMachine, distribution)
+    return feedProber(data, count, stateMachine, distribution) !== null
         ? distribution.getConfidence() : 0.01;
 }
 
@@ -245,7 +245,8 @@ function probeGb18030(data, count) {
     const distribution = new DistributionAnalysis(
         GB2312_FREQUENT_BITS, 3760, 0.90, getGb2312Order);
 
-    return feedProber(data, count, stateMachine, distribution)
+    // A four-byte signature does not change the existing distribution score.
+    return feedProber(data, count, stateMachine, distribution) !== null
         ? distribution.getConfidence() : 0.01;
 }
 
@@ -367,13 +368,25 @@ function getShiftJisHiraganaOrder(first, second) {
 }
 
 function feedProber(data, count, stateMachine, distribution) {
+    let fourByteSignatures = 0;
     for (let i = 0; i < count; i++) {
         const state = stateMachine.nextState(data[i]);
 
-        if (state === STATE_ERROR) return false;
+        if (state === STATE_ERROR) return null;
 
+        // Only the GB18030 table reaches ITS_ME, after a four-byte sequence.
         if (state === STATE_ITS_ME) {
-            break;
+            const pointer = (data[i - 3] - 0x81) * 12600 +
+                (data[i - 2] - 0x30) * 1260 +
+                (data[i - 1] - 0x81) * 10 +
+                (data[i] - 0x30);
+            // The byte pattern also matches unassigned pointers.
+            if (pointer > 39419 && (pointer < 189000 || pointer > 1237575)) return null;
+
+            fourByteSignatures++;
+            stateMachine.currentState = STATE_START;
+            stateMachine.currentCharLen = 0;
+            continue;
         }
 
         if (state !== STATE_START) {
@@ -385,8 +398,8 @@ function feedProber(data, count, stateMachine, distribution) {
             distribution.handleOneChar(data[i - 1], data[i]);
         }
     }
-    return count < data.length || stateMachine.currentState === STATE_START ||
-        stateMachine.currentState === STATE_ITS_ME;
+    return count < data.length || stateMachine.currentState === STATE_START
+        ? fourByteSignatures : null;
 }
 
 class DistributionAnalysis {
