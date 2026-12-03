@@ -11,7 +11,7 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - Update pyodide to v314.0.8
-- Update opencc_purepy to v1.5.3-beta4
+- Update opencc_purepy to v1.5.3-beta5
 - Count Unicode code points incrementally in CodeMirror and reuse those counts in conversion statistics.
 - Start fresh input undo histories when opening, re-decoding, or clearing a file. Opening and re-decoding preserve focus.
 - Support UTF-32 LE and BE in Open File and the Drop Zone, alongside CP932-compatible Shift-JIS.
